@@ -528,6 +528,26 @@ class CSGClient:
             return resp_data[JSON_KEY_DATA]
         self._handle_unsuccessful_response(path, resp_data)
 
+    def api_query_ladder_valid_period(
+        self, ele_customer_id: str, user_no: str
+    ):
+        """阶梯电价：用户阶梯有效期（2026-12-08 从南网在线 App 逆向发现）
+
+        来源：App v5.0.10 离线包 tariff-policy 中
+              queryUserValidPeriod({ eleCustId: bindingId, userNo: 户号 })
+        注意：后端营销系统故障时返回 sta=02（Message part ...），
+              与 queryDayElectricChargeByMPoint 同一根因。
+        """
+        path = "ladderRate/queryUserValidPeriod"
+        payload = {
+            JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id),
+            "userNo": user_no,
+        }
+        _, resp_data = self._make_request(path, payload)
+        if resp_data[JSON_KEY_STA] == RESP_STA_SUCCESS:
+            return resp_data[JSON_KEY_DATA]
+        self._handle_unsuccessful_response(path, resp_data)
+
     def api_query_account_surplus(self, area_code: str, ele_customer_id: str):
         """Contains: balance and arrears"""
         path = "charge/queryUserAccountNumberSurplus"
