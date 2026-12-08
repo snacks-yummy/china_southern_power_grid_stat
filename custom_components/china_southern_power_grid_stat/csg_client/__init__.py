@@ -537,6 +537,7 @@ class CSGClient:
             return resp_data[JSON_KEY_DATA]
         self._handle_unsuccessful_response(path, resp_data)
 
+
     def api_get_fee_analyze_details(
         self, year: int, area_code: str, ele_customer_id: str
     ):
@@ -631,6 +632,9 @@ class CSGClient:
             self.api_query_authentication_result()
         except NotLoggedIn:
             return False
+        except CSGAPIError:
+            # 本地补丁：非常规 sta（风控/接口变更）也视为校验不通过，而不是抛异常
+            return False
         return True
 
     def logout(self, login_type: LoginType):
@@ -693,69 +697,33 @@ class CSGClient:
     def get_month_daily_cost_detail(
         self, account: CSGElectricityAccount, year_month: tuple[int, int]
     ) -> tuple[float | None, float | None, dict, list[dict[str, str | float]]]:
-        """Get daily cost of current month"""
-
+        """Get the month's total cost from annual fee-analyze (getAnalyzeFeeDetails)."""
         year, month = year_month
+        target = f"{year}-{month:02d}"
 
-        resp_data = self.api_query_day_electric_charge_by_m_point(
-            year,
-            month,
-            account.area_code,
-            account.ele_customer_id,
-            account.metering_point_id,
+        resp_data = self.api_get_fee_analyze_details(
+            year, account.area_code, account.ele_customer_id
         )
 
+        month_total_cost = None
+        month_total_kwh = None
         by_day = []
-        for d_data in resp_data["result"]:
-            by_day.append(
-                {
-                    WF_ATTR_DATE: d_data["date"],
-                    WF_ATTR_CHARGE: float(d_data["charge"]),
-                    WF_ATTR_KWH: float(d_data["power"]),
-                }
-            )
+        for m_data in resp_data.get("electricAndChargeList", []):
+            if str(m_data.get("yearMonth", "")) == target:
+                if m_data.get("actualTotalAmount") is not None:
+                    month_total_cost = float(m_data["actualTotalAmount"])
+                if m_data.get("billingElectricity") is not None:
+                    month_total_kwh = float(m_data["billingElectricity"])
+                break
 
-        # sometimes the data by day is present, but the total amount and ladder are not
-
-        if resp_data["totalElectricity"] is not None:
-            month_total_cost = float(resp_data["totalElectricity"])
-        else:
-            month_total_cost = None
-
-        if resp_data["totalPower"] is not None:
-            month_total_kwh = float(resp_data["totalPower"])
-        else:
-            month_total_kwh = None
-
-        # sometimes the ladder info is null, handle that
-        if resp_data["ladderEle"] is not None:
-            current_ladder = int(resp_data["ladderEle"])
-        else:
-            current_ladder = None
-        # "2023-05-01 00:00:00.0"
-        if resp_data["ladderEleStartDate"] is not None:
-            current_ladder_start_date = datetime.datetime.strptime(
-                resp_data["ladderEleStartDate"], "%Y-%m-%d %H:%M:%S.%f"
-            )
-        else:
-            current_ladder_start_date = None
-        if resp_data["ladderEleSurplus"] is not None:
-            current_ladder_remaining_kwh = float(resp_data["ladderEleSurplus"])
-        else:
-            current_ladder_remaining_kwh = None
-        if resp_data["ladderEleTariff"] is not None:
-            current_tariff = float(resp_data["ladderEleTariff"])
-        else:
-            current_tariff = None
-        # TODO what will happen to `current_ladder_remaining_kwh` when it's the last ladder?
         ladder = {
-            WF_ATTR_LADDER: current_ladder,
-            WF_ATTR_LADDER_START_DATE: current_ladder_start_date,
-            WF_ATTR_LADDER_REMAINING_KWH: current_ladder_remaining_kwh,
-            WF_ATTR_LADDER_TARIFF: current_tariff,
+            WF_ATTR_LADDER: None,
+            WF_ATTR_LADDER_START_DATE: None,
+            WF_ATTR_LADDER_REMAINING_KWH: None,
+            WF_ATTR_LADDER_TARIFF: None,
         }
-
         return month_total_cost, month_total_kwh, ladder, by_day
+
 
     def get_balance_and_arrears(
         self, account: CSGElectricityAccount
@@ -778,8 +746,9 @@ class CSGClient:
             year, account.area_code, account.ele_customer_id
         )
 
-        total_year_kwh = resp_data["totalBillingElectricity"]
-        total_year_charge = resp_data["totalActualAmount"]
+        # ⚠️ 修复（2026-09-04）：南网 api 的 totalBillingElectricity / totalActualAmount 字段
+        # "滞后"——只统计到最近一个已结算月(不含当前月/最近月)，导致"今年总用电"偏小(比逐月求和少)。
+        # 改用 electricAndChargeList(逐月) 累加 = 真实"今年至今"。若列表为空则回退原字段。
         by_month = []
         for m_data in resp_data["electricAndChargeList"]:
             by_month.append(
@@ -789,6 +758,12 @@ class CSGClient:
                     WF_ATTR_KWH: float(m_data["billingElectricity"]),
                 }
             )
+        if by_month:
+            total_year_charge = sum(m[WF_ATTR_CHARGE] for m in by_month)
+            total_year_kwh = sum(m[WF_ATTR_KWH] for m in by_month)
+        else:
+            total_year_charge = resp_data["totalActualAmount"]
+            total_year_kwh = resp_data["totalBillingElectricity"]
         return float(total_year_charge), float(total_year_kwh), by_month
 
     def get_yesterday_kwh(self, account: CSGElectricityAccount) -> float:

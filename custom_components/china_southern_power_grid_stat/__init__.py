@@ -42,7 +42,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             CONF_AUTH_TOKEN: entry.data[CONF_AUTH_TOKEN],
         }
     )
-    if not await hass.async_add_executor_job(client.verify_login):
+    login_ok = None
+    try:
+        login_ok = await hass.async_add_executor_job(client.verify_login)
+    except OSError as err:
+        # 网络不可达(如 95598.csg.cn 出口路由断)时，不中断加载；
+        # 让平台正常建立，coordinator 取数失败时回退到 csg_last_data.json 缓存。
+        _LOGGER.warning(
+            "CSG verify_login 网络错误，跳过校验并继续加载（数据将回退缓存）: %s", err
+        )
+        login_ok = None
+    if login_ok is False:
         raise ConfigEntryAuthFailed("Login expired")
 
     hass.data[DOMAIN][entry.entry_id] = {}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import logging
 import time
 import traceback
@@ -319,7 +320,7 @@ class CSGEnergySensor(CSGBaseSensor):
 class CSGCostSensor(CSGBaseSensor):
     """Representation of a CSG Cost Sensor."""
 
-    _attr_native_unit_of_measurement = "CNY"
+    _attr_native_unit_of_measurement = "元"
     _attr_device_class = SensorDeviceClass.MONETARY
     _attr_state_class = SensorStateClass.TOTAL
     _attr_icon = "mdi:currency-cny"
@@ -358,6 +359,7 @@ class CSGCoordinator(DataUpdateCoordinator):
         self._last_month_ym = None
         self._this_month_update_completed_flag = asyncio.Event()
         self._gathered_data = {}
+        self._cache_path = hass.config.path("csg_last_data.json")
 
     async def _async_refresh_client(self):
         """Refresh the client, update the user data.
@@ -438,6 +440,15 @@ class CSGCoordinator(DataUpdateCoordinator):
             self._client.get_yesterday_kwh,
             account,
         )
+        if success and result is None:
+            # 2026-10-11 本地补丁(DSH)：接口偶尔返回 power=null（瞬态），重试一次
+            _LOGGER.debug(
+                "Yesterday kwh is None for %s, retrying once",
+                account.account_number,
+            )
+            success, result = await self._async_fetch(
+                self._client.get_yesterday_kwh, account
+            )
         if success and result is not None:
             yesterday_kwh = result
             _LOGGER.debug(
@@ -446,11 +457,18 @@ class CSGCoordinator(DataUpdateCoordinator):
                 result,
             )
         else:
-            yesterday_kwh = STATE_UNAVAILABLE
-            _LOGGER.error(
-                "Error updating yesterday's kwh for account %s: %s",
+            # 2026-10-11 本地补丁(DSH)：拿不到就沿用上一次的好值，不要打成 unavailable。
+            # 原行为：一次启动失败 → 实体 unknown 且 update_interval=14400 ⇒ 坏 4 小时；
+            #         且日志打 ERROR 造成告警疲劳。
+            prev = (self._gathered_data.get(account.account_number) or {}).get(
+                SUFFIX_YESTERDAY_KWH
+            )
+            yesterday_kwh = prev if prev not in (None, STATE_UNAVAILABLE) else STATE_UNAVAILABLE
+            _LOGGER.warning(
+                "昨日用电暂不可用(account=%s, result=%s) → 沿用上次值: %s",
                 account.account_number,
                 result,
+                yesterday_kwh,
             )
         self._gathered_data[account.account_number][
             SUFFIX_YESTERDAY_KWH
@@ -947,6 +965,38 @@ class CSGCoordinator(DataUpdateCoordinator):
         )
 
     async def _async_update_data(self) -> dict[str, Any]:
+        try:
+            result = await self._do_fetch()
+            await self.hass.async_add_executor_job(self._persist, result)
+            return result
+        except ConfigEntryAuthFailed:
+            # 登录真正失效：交给上层触发 reauth，不缓存兜底
+            raise
+        except Exception:
+            _LOGGER.warning("CSG 电费数据获取失败，改用上次成功值(缓存)展示")
+            cached = self._load_cached()
+            if cached is None:
+                raise
+            # 返回缓存数据（视作一次成功的刷新），让实体照常收到数据并显示，
+            # 避免 re-raise 导致 last_update_success=False、数据未能推送到实体。
+            return cached
+
+    def _load_cached(self):
+        try:
+            with open(self._cache_path, encoding="utf-8") as f:
+                d = json.load(f)
+                return d if isinstance(d, dict) else None
+        except Exception:
+            return None
+
+    def _persist(self, data):
+        try:
+            with open(self._cache_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+        except Exception:
+            pass
+
+    async def _do_fetch(self) -> dict[str, Any]:
         """Fetch data from API endpoint.
 
         This is the place to pre-process the data to lookup tables
