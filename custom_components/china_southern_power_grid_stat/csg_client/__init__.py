@@ -424,7 +424,7 @@ class CSGClient:
         payload = {
             JSON_KEY_AREA_CODE: area_code,
             "eleCustNumberList": [
-                {JSON_KEY_ELE_CUST_ID: ele_customer_id, JSON_KEY_AREA_CODE: area_code}
+                {JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id), JSON_KEY_AREA_CODE: area_code}
             ],
         }
         # custom_headers = {"funid": "100t002"}
@@ -446,7 +446,7 @@ class CSGClient:
         path = "charge/queryDayElectricByMPoint"
         payload = {
             JSON_KEY_AREA_CODE: area_code,
-            JSON_KEY_ELE_CUST_ID: ele_customer_id,
+            JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id),
             JSON_KEY_YEAR_MONTH: f"{year}{month:02d}",
             JSON_KEY_METERING_POINT_ID: metering_point_id,
         }
@@ -473,7 +473,7 @@ class CSGClient:
         path = "charge/queryDayElectricChargeByMPoint"
         payload = {
             JSON_KEY_AREA_CODE: area_code,
-            JSON_KEY_ELE_CUST_ID: ele_customer_id,
+            JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id),
             JSON_KEY_YEAR_MONTH: f"{year}{month:02d}",
             JSON_KEY_METERING_POINT_ID: metering_point_id,
         }
@@ -496,7 +496,7 @@ class CSGClient:
         path = "charge/queryDayElectricAndTemperature"
         payload = {
             JSON_KEY_AREA_CODE: area_code,
-            JSON_KEY_ELE_CUST_ID: ele_customer_id,
+            JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id),
             JSON_KEY_YEAR_MONTH: f"{year}{month:02d}",
             JSON_KEY_METERING_POINT_ID: metering_point_id,
         }
@@ -518,7 +518,7 @@ class CSGClient:
         path = "charge/queryElectricityCalendar"
         payload = {
             JSON_KEY_AREA_CODE: area_code,
-            JSON_KEY_ELE_CUST_ID: ele_customer_id,
+            JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id),
             JSON_KEY_YEAR_MONTH: f"{year}{month:02d}",
             JSON_KEY_METERING_POINT_ID: metering_point_id,
             "deviceIdentif": metering_point_number,
@@ -531,7 +531,7 @@ class CSGClient:
     def api_query_account_surplus(self, area_code: str, ele_customer_id: str):
         """Contains: balance and arrears"""
         path = "charge/queryUserAccountNumberSurplus"
-        payload = {JSON_KEY_AREA_CODE: area_code, JSON_KEY_ELE_CUST_ID: ele_customer_id}
+        payload = {JSON_KEY_AREA_CODE: area_code, JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id)}
         _, resp_data = self._make_request(path, payload)
         if resp_data[JSON_KEY_STA] == RESP_STA_SUCCESS:
             return resp_data[JSON_KEY_DATA]
@@ -548,7 +548,7 @@ class CSGClient:
         payload = {
             JSON_KEY_AREA_CODE: area_code,
             "electricityBillYear": year,
-            JSON_KEY_ELE_CUST_ID: ele_customer_id,
+            JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id),
             JSON_KEY_METERING_POINT_ID: None,  # this is set to null in api
         }
         _, resp_data = self._make_request(path, payload)
@@ -563,7 +563,7 @@ class CSGClient:
     ) -> dict:
         """Contains: power consumption(kWh) of yesterday"""
         path = "charge/queryDayElectricByMPointYesterday"
-        payload = {JSON_KEY_ELE_CUST_ID: ele_customer_id, JSON_KEY_AREA_CODE: area_code}
+        payload = {JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id), JSON_KEY_AREA_CODE: area_code}
         _, resp_data = self._make_request(path, payload)
         if resp_data[JSON_KEY_STA] == RESP_STA_SUCCESS:
             return resp_data[JSON_KEY_DATA]
@@ -575,7 +575,7 @@ class CSGClient:
         payload = {
             JSON_KEY_AREA_CODE: area_code,
             "eleModels": [
-                {JSON_KEY_ELE_CUST_ID: ele_customer_id, JSON_KEY_AREA_CODE: area_code}
+                {JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id), JSON_KEY_AREA_CODE: area_code}
             ],
             "type": _type,
         }
@@ -621,10 +621,33 @@ class CSGClient:
         """Set self.auth_token and client generated cookies"""
         self.auth_token = auth_token
 
+    def _cid(self, ele_customer_id: str) -> str:
+        """把【用电户号】映射为【bindingId】。
+        2026-12-08 起南网把 eleCustId 的语义改成了 bindingId，
+        直接传户号会报「用户编号不能为空 / 没有绑定户号」。
+        """
+        m = getattr(self, "_binding_map", None) or {}
+        r = m.get(ele_customer_id, ele_customer_id)
+        if r == ele_customer_id and ele_customer_id:
+            _LOGGER.debug("CSG _cid miss: id=%s map=%s", ele_customer_id, m)
+        return r
+
     def initialize(self):
         """Initialize the client"""
         resp_data = self.api_get_user_info()
         self.customer_number = resp_data[JSON_KEY_CUST_NUMBER]
+        # 建立 户号 -> bindingId 映射（每次登录 bindingId 都会变，必须运行时获取）
+        try:
+            accts = self.api_get_all_linked_electricity_accounts() or []
+            self._binding_map = {
+                a.get("eleCustNumber"): a.get("bindingId")
+                for a in accts
+                if a.get("bindingId")
+            }
+            _LOGGER.debug("CSG binding map: %s", self._binding_map)
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.warning("build binding map failed: %s", err)
+            self._binding_map = {}
 
     def verify_login(self) -> bool:
         """Verify validity of the session"""
@@ -663,7 +686,7 @@ class CSGClient:
             account = CSGElectricityAccount(
                 account_number=item["eleCustNumber"],
                 area_code=item[JSON_KEY_AREA_CODE],
-                ele_customer_id=item["bindingId"],
+                ele_customer_id=item["eleCustNumber"],  # 2026-12-08: 改用稳定户号，运行时再映射 bindingId
                 metering_point_id=metering_point_id,
                 metering_point_number=metering_point_number,
                 address=item["eleAddress"],

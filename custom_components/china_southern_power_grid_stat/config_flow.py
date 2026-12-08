@@ -315,6 +315,11 @@ class CSGConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def check_and_set_unique_id(self, username: str):
         """set unique id for the config entry, abort if already configured"""
         # TODO: username (mobile) may not be the best unique id
+        # 2026-12-08 本地修复：重认证流程中 entry 必然已存在，
+        # 若仍执行 _abort_if_unique_id_configured() 会直接 abort(already_configured)，
+        # 导致「点击重新认证 → 提示已绑定账号」永远失败。
+        if getattr(self, "_reauth_entry", None) is not None:
+            return
         unique_id = f"CSG-{username}"
         await self.async_set_unique_id(unique_id)
         self._abort_if_unique_id_configured()

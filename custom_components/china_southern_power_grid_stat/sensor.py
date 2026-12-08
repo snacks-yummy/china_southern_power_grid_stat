@@ -1014,9 +1014,20 @@ class CSGCoordinator(DataUpdateCoordinator):
         config_entry_need_update = False
         await self._async_refresh_client()
         new_config = self._config.copy()
+        # 2026-12-08：bindingId 与 meteringPointId 会随每次登录变化，
+        # 不能沿用配置里持久化的旧值，每轮更新都向服务端拉取最新账户信息。
+        fresh_accounts = {}
+        try:
+            _accts = await self.hass.async_add_executor_job(
+                self._client.get_all_electricity_accounts
+            )
+            fresh_accounts = {a.account_number: a for a in _accts}
+            _LOGGER.debug("refreshed %d accounts from server", len(fresh_accounts))
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.warning("refresh accounts failed, fallback to config: %s", err)
         for account_number, account_data in self._config[CONF_ELE_ACCOUNTS].items():
             self._gathered_data[account_number] = {}
-            account = CSGElectricityAccount.load(account_data)
+            account = fresh_accounts.get(account_number) or CSGElectricityAccount.load(account_data)
             # handling the addition of metering point number
             if not account.metering_point_number:
                 if not metering_point_data:
