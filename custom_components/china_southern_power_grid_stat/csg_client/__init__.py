@@ -958,11 +958,32 @@ class CSGClient:
                 except Exception:  # pylint: disable=broad-except
                     _bl = None
             if _bl:
+                # 该月无账单（通常为当月）：档位/剩余按【当月累计用电量】判定，
+                # 单价取自最近一期账单的阶梯表（与 utility_elf 口径一致）
+                _tier = _bl["tier"]; _price = _bl["price"]; _rem = _bl.get("remaining")
+                _prices = [r["price"] for r in (_bl.get("rows") or [])]
+                try:
+                    _day = self.api_query_day_electric_by_m_point(
+                        year, month, account.area_code,
+                        account.ele_customer_id, account.metering_point_id,
+                    )
+                    _usage = float(_day.get("totalPower") or 0)
+                    _mnum = int(month)
+                    _summer = 5 <= _mnum <= 10
+                    _t1, _t2 = (260.0, 600.0) if _summer else (200.0, 400.0)
+                    _tier = 1 if _usage <= _t1 else (2 if _usage <= _t2 else 3)
+                    _cap = _t1 if _tier == 1 else (_t2 if _tier == 2 else None)
+                    _rem = round(_cap - _usage, 2) if _cap is not None else None
+                    if len(_prices) >= _tier:
+                        _price = _prices[_tier - 1]
+                    _LOGGER.debug("current tier from usage: %s/%s deg -> tier %s", _usage, f"{year}{month:02d}", _tier)
+                except Exception as _e:  # pylint: disable=broad-except
+                    _LOGGER.debug("current tier calc failed: %s", _e)
                 ladder = {
-                    WF_ATTR_LADDER: _bl["tier"],
+                    WF_ATTR_LADDER: _tier,
                     WF_ATTR_LADDER_START_DATE: f"{year}-{month:02d}-01",
-                    WF_ATTR_LADDER_REMAINING_KWH: _bl.get("remaining"),
-                    WF_ATTR_LADDER_TARIFF: _bl["price"],
+                    WF_ATTR_LADDER_REMAINING_KWH: _rem,
+                    WF_ATTR_LADDER_TARIFF: _price,
                 }
                 _LOGGER.debug("ladder from bill pdf: %s", _bl["tier"])
         return month_total_cost, month_total_kwh, ladder, by_day
