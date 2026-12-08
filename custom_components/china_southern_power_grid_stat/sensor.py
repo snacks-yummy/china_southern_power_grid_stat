@@ -1028,6 +1028,23 @@ class CSGCoordinator(DataUpdateCoordinator):
         for account_number, account_data in self._config[CONF_ELE_ACCOUNTS].items():
             self._gathered_data[account_number] = {}
             account = fresh_accounts.get(account_number) or CSGElectricityAccount.load(account_data)
+            # 2026-12-08 自愈：服务端的 bindingId / 计量点每轮都可能变化，
+            # 与配置不一致时自动写回，避免依赖手工迁移（否则登录一次就永久失配）。
+            if account_number in fresh_accounts:
+                _old = new_config[CONF_ELE_ACCOUNTS].get(account_number) or {}
+                if (
+                    _old.get("ele_customer_id") != account.ele_customer_id
+                    or _old.get("metering_point_id") != account.metering_point_id
+                    or _old.get("metering_point_number") != account.metering_point_number
+                ):
+                    _LOGGER.info(
+                        "CSG 账户自愈: %s ele_customer_id %s -> %s",
+                        account_number,
+                        _old.get("ele_customer_id"),
+                        account.ele_customer_id,
+                    )
+                    config_entry_need_update = True
+                    new_config[CONF_ELE_ACCOUNTS][account_number] = account.dump()
             # handling the addition of metering point number
             if not account.metering_point_number:
                 if not metering_point_data:

@@ -629,7 +629,13 @@ class CSGClient:
         m = getattr(self, "_binding_map", None) or {}
         r = m.get(ele_customer_id, ele_customer_id)
         if r == ele_customer_id and ele_customer_id:
-            _LOGGER.debug("CSG _cid miss: id=%s map=%s", ele_customer_id, m)
+            # 兜底：配置里可能残留旧的 bindingId（8 位 base62），
+            # 单账户场景下直接用当前唯一的 bindingId。
+            if len(m) == 1:
+                r = next(iter(m.values()))
+                _LOGGER.debug("CSG _cid fallback: %s -> %s", ele_customer_id, r)
+            else:
+                _LOGGER.debug("CSG _cid miss: id=%s map=%s", ele_customer_id, m)
         return r
 
     def initialize(self):
