@@ -576,6 +576,24 @@ class CSGClient:
             return resp_data[JSON_KEY_DATA]
         self._handle_unsuccessful_response(path, resp_data)
 
+    def api_query_lately_bill_elec(
+        self, area_code: str, ele_customer_id: str
+    ) -> dict:
+        """最近一期已结算账单（2026-12-08 从南网在线 App 逆向发现）
+
+        返回 electricityBillYearMonth / totalPower / receieElectricity /
+        arrears / readingDate 等。不经过营销系统，稳定可用。
+        """
+        path = "charge/queryLatelyBillElec"
+        payload = {
+            JSON_KEY_AREA_CODE: area_code,
+            JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id),
+        }
+        _, resp_data = self._make_request(path, payload)
+        if resp_data[JSON_KEY_STA] == RESP_STA_SUCCESS:
+            return resp_data[JSON_KEY_DATA]
+        self._handle_unsuccessful_response(path, resp_data)
+
     def api_query_day_electric_by_m_point_yesterday(
         self,
         area_code: str,
@@ -764,6 +782,25 @@ class CSGClient:
                 if m_data.get("billingElectricity") is not None:
                     month_total_kwh = float(m_data["billingElectricity"])
                 break
+
+        # 2026-12-08：年度列表里查不到该月时（如 1 月要上一年 12 月），
+        # 用「最近一期已结算账单」接口兜底（独立数据源，不走营销系统）
+        if month_total_cost is None or month_total_kwh is None:
+            try:
+                lately = self.api_query_lately_bill_elec(
+                    account.area_code, account.ele_customer_id
+                )
+                if str(lately.get("electricityBillYearMonth", "")) == f"{year}{month:02d}":
+                    if month_total_cost is None and lately.get("receieElectricity") is not None:
+                        month_total_cost = float(lately["receieElectricity"])
+                    if month_total_kwh is None and lately.get("totalPower") is not None:
+                        month_total_kwh = float(lately["totalPower"])
+                    _LOGGER.debug(
+                        "month %s filled from lately bill: %s / %s",
+                        target, month_total_cost, month_total_kwh,
+                    )
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.debug("lately bill fallback failed: %s", err)
 
         ladder = {
             WF_ATTR_LADDER: None,
