@@ -576,6 +576,104 @@ class CSGClient:
             return resp_data[JSON_KEY_DATA]
         self._handle_unsuccessful_response(path, resp_data)
 
+    # ==== 电费账单 PDF（2026-12-08 逆向突破）====
+    # 参数经 App 离线包确认：{eleCustId, areaCode, electricityBillYearMonth}
+    # 实测可取到 base64 PDF，内含阶梯电价三档数据。
+    def api_query_elec_bill_pdf(
+        self, area_code: str, ele_customer_id: str, year_month: str
+    ) -> str | None:
+        """取某月电费账单 PDF（返回 base64 字符串）"""
+        path = "charge/selectElecBillDetailsGD"
+        payload = {
+            JSON_KEY_AREA_CODE: area_code,
+            JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id),
+            "electricityBillYearMonth": year_month,
+        }
+        _, resp_data = self._make_request(path, payload)
+        if resp_data[JSON_KEY_STA] != RESP_STA_SUCCESS:
+            return None
+        bills = (resp_data.get(JSON_KEY_DATA) or {}).get("pdfBills") or []
+        return bills[0].get("base64Pdf") if bills else None
+
+    @staticmethod
+    def parse_bill_ladder(pdf_b64: str) -> list[dict]:
+        """从电费账单 PDF 解析阶梯电价三档数据。
+
+        返回 [{"tier":1,"kwh":200.0,"price":0.59886875,"amount":119.77}, ...]
+        实现：解压 PDF 内容流 → 提取 Tj 文本 → 按 "( 1 )" 标记定位三档。
+        """
+        import base64
+        import re as _re
+        import zlib as _zlib
+
+        try:
+            raw = base64.b64decode(pdf_b64)
+        except Exception:
+            return []
+        streams = []
+        for m in _re.finditer(rb"stream\r?\n(.*?)endstream", raw, _re.S):
+            try:
+                streams.append(_zlib.decompress(m.group(1)))
+            except Exception:
+                continue
+        blob = b"".join(streams)
+
+        def _dec(b: bytes) -> str:
+            b = b.replace(b"\\(", b"(").replace(b"\\)", b")")
+            if len(b) % 2 == 0:
+                try:
+                    t = b.decode("utf-16-be")
+                    if all(32 <= ord(c) < 0x3000 for c in t):
+                        return t
+                except Exception:
+                    pass
+            try:
+                t = b.decode("gbk")
+                if any("\u4e00" <= c <= "\u9fff" for c in t):
+                    return t
+            except Exception:
+                pass
+            return b.decode("latin-1", "replace")
+
+        texts = []
+        for m in _re.finditer(rb"\(((?:\\.|[^\\()])*)\)\s*Tj", blob):
+            texts.append(_dec(m.group(1)).replace("\x00", ""))
+
+        rows = []
+        for i, t in enumerate(texts):
+            mt = _re.search(r"\(\s*([123])\s*\)", t)
+            if not mt:
+                continue
+            tier = int(mt.group(1))
+            nums = []
+            for j in range(i + 1, min(i + 6, len(texts))):
+                v = texts[j].strip()
+                if _re.fullmatch(r"\d+(\.\d+)?", v):
+                    nums.append(float(v))
+                if len(nums) == 3:
+                    break
+            if len(nums) == 3:
+                rows.append({"tier": tier, "kwh": nums[0],
+                             "price": nums[1], "amount": nums[2]})
+        return rows
+
+    def get_bill_ladder(self, account: CSGElectricityAccount, year_month: str) -> dict | None:
+        """取某月账单 PDF 并解析阶梯；失败返回 None"""
+        try:
+            pdf = self.api_query_elec_bill_pdf(
+                account.area_code, account.ele_customer_id, year_month
+            )
+            if not pdf:
+                return None
+            rows = self.parse_bill_ladder(pdf)
+            used = [r for r in rows if r["kwh"] > 0]
+            if not used:
+                return None
+            cur = max(used, key=lambda r: r["tier"])
+            return {"tier": cur["tier"], "price": cur["price"], "rows": rows}
+        except Exception:  # pylint: disable=broad-except
+            return None
+
     def api_query_old_charge(
         self, area_code: str, ele_customer_id: str
     ) -> dict | None:
@@ -834,6 +932,28 @@ class CSGClient:
             WF_ATTR_LADDER_REMAINING_KWH: None,
             WF_ATTR_LADDER_TARIFF: None,
         }
+        # 2026-12-08：阶梯数据从电费账单 PDF 解析（原有接口因营销系统故障不可用）
+        if ladder[WF_ATTR_LADDER] is None:
+            _bl = self.get_bill_ladder(account, f"{year}{month:02d}")
+            if not _bl:
+                # 当月账单未出（如 12 月），退回最近一期已结算账单
+                try:
+                    _latest = self.api_query_lately_bill_elec(
+                        account.area_code, account.ele_customer_id
+                    )
+                    _ym = str((_latest or {}).get("electricityBillYearMonth") or "")
+                    if _ym and _ym != f"{year}{month:02d}":
+                        _bl = self.get_bill_ladder(account, _ym)
+                except Exception:  # pylint: disable=broad-except
+                    _bl = None
+            if _bl:
+                ladder = {
+                    WF_ATTR_LADDER: _bl["tier"],
+                    WF_ATTR_LADDER_START_DATE: f"{year}-{month:02d}-01",
+                    WF_ATTR_LADDER_REMAINING_KWH: None,
+                    WF_ATTR_LADDER_TARIFF: _bl["price"],
+                }
+                _LOGGER.debug("ladder from bill pdf: %s", _bl["tier"])
         return month_total_cost, month_total_kwh, ladder, by_day
 
 
