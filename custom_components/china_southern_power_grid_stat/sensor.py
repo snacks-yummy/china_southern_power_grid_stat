@@ -32,6 +32,7 @@ from . import CONF_UPDATED_AT
 from .const import (
     ATTR_KEY_CURRENT_LADDER_START_DATE,
     ATTR_KEY_LAST_MONTH_BY_DAY,
+    ATTR_KEY_ARR_DETAIL,
     ATTR_KEY_LAST_YEAR_BY_MONTH,
     ATTR_KEY_LATEST_DAY_DATE,
     ATTR_KEY_THIS_MONTH_BY_DAY,
@@ -98,7 +99,12 @@ async def async_setup_entry(
             # balance
             CSGCostSensor(coordinator, ele_account_number, SUFFIX_BAL),
             # arrears
-            CSGCostSensor(coordinator, ele_account_number, SUFFIX_ARR),
+            CSGCostSensor(
+                coordinator,
+                ele_account_number,
+                SUFFIX_ARR,
+                extra_state_attributes_key=[ATTR_KEY_ARR_DETAIL],
+            ),
             # yesterday kwh
             CSGEnergySensor(
                 coordinator,
@@ -295,15 +301,24 @@ class CSGBaseSensor(
         self._attr_native_value = new_native_value
 
         if self._extra_state_attributes_key:
-            new_attributes = account_data.get(self._extra_state_attributes_key)
-            if new_attributes is None:
-                new_attributes = {}
-                _LOGGER.warning(
-                    "%s attribute %s not found in coordinator data",
-                    self.unique_id,
-                    self._extra_state_attributes_key,
-                )
-            self._attr_extra_state_attributes = new_attributes
+            keys = self._extra_state_attributes_key
+            if isinstance(keys, (list, tuple)):
+                merged = {}
+                for k in keys:
+                    v = account_data.get(k)
+                    if isinstance(v, dict):
+                        merged.update(v)
+                self._attr_extra_state_attributes = merged
+            else:
+                new_attributes = account_data.get(keys)
+                if new_attributes is None:
+                    new_attributes = {}
+                    _LOGGER.warning(
+                        "%s attribute %s not found in coordinator data",
+                        self.unique_id,
+                        keys,
+                    )
+                self._attr_extra_state_attributes = new_attributes
         _LOGGER.debug("%s state update done!", self.unique_id)
         self.async_write_ha_state()
 
@@ -433,6 +448,18 @@ class CSGCoordinator(DataUpdateCoordinator):
             )
         self._gathered_data[account.account_number][SUFFIX_BAL] = balance
         self._gathered_data[account.account_number][SUFFIX_ARR] = arrears
+        # 2026-12-08：有欠费时才查询欠费明细，避免多余请求
+        arr_detail = {}
+        try:
+            if isinstance(arrears, (int, float)) and float(arrears) > 0:
+                ok, res = await self._async_fetch(
+                    self._client.get_arrears_detail, account
+                )
+                if ok and res:
+                    arr_detail = res if isinstance(res, dict) else {"items": res}
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.debug("arrears detail failed: %s", err)
+        self._gathered_data[account.account_number][ATTR_KEY_ARR_DETAIL] = arr_detail
 
     async def _async_update_yesterday_kwh(self, account: CSGElectricityAccount):
         """Update yesterday's kwh"""

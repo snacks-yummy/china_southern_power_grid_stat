@@ -576,6 +576,32 @@ class CSGClient:
             return resp_data[JSON_KEY_DATA]
         self._handle_unsuccessful_response(path, resp_data)
 
+    def api_query_old_charge(
+        self, area_code: str, ele_customer_id: str
+    ) -> dict | None:
+        """欠费明细查询（2026-12-08 从 App 逆向发现）
+
+        sta=66 表示「无欠费信息」，返回 None。
+        """
+        path = "charge/queryOldCharge"
+        payload = {
+            JSON_KEY_AREA_CODE: area_code,
+            JSON_KEY_ELE_CUST_ID: self._cid(ele_customer_id),
+        }
+        _, resp_data = self._make_request(path, payload)
+        if resp_data[JSON_KEY_STA] == RESP_STA_SUCCESS:
+            return resp_data[JSON_KEY_DATA]
+        return None
+
+    def get_arrears_detail(self, account: CSGElectricityAccount) -> dict | None:
+        """仅在存在欠费时调用；异常或无数据返回 None"""
+        try:
+            return self.api_query_old_charge(
+                account.area_code, account.ele_customer_id
+            )
+        except Exception:  # pylint: disable=broad-except
+            return None
+
     def api_query_lately_bill_elec(
         self, area_code: str, ele_customer_id: str
     ) -> dict:
