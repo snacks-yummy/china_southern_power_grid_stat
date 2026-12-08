@@ -670,7 +670,18 @@ class CSGClient:
             if not used:
                 return None
             cur = max(used, key=lambda r: r["tier"])
-            return {"tier": cur["tier"], "price": cur["price"], "rows": rows}
+            # 阶梯基数（2026-12-08 由多个月账单反推确认）：
+            #   广东居民阶梯电价按月、分季节
+            #   夏季 5-10 月：1档 0-260，2档 260-600，3档 >600
+            #   非夏季 11-4 月：1档 0-200，2档 200-400，3档 >400
+            month_num = int(str(year_month)[4:6]) if len(str(year_month)) == 6 else 0
+            summer = 5 <= month_num <= 10
+            caps = (260.0, 600.0) if summer else (200.0, 400.0)
+            total_kwh = sum(r["kwh"] for r in rows)
+            cap = caps[0] if cur["tier"] == 1 else (caps[1] if cur["tier"] == 2 else None)
+            remaining = round(cap - total_kwh, 2) if cap is not None else None
+            return {"tier": cur["tier"], "price": cur["price"],
+                    "remaining": remaining, "total_kwh": total_kwh, "rows": rows}
         except Exception:  # pylint: disable=broad-except
             return None
 
@@ -950,7 +961,7 @@ class CSGClient:
                 ladder = {
                     WF_ATTR_LADDER: _bl["tier"],
                     WF_ATTR_LADDER_START_DATE: f"{year}-{month:02d}-01",
-                    WF_ATTR_LADDER_REMAINING_KWH: None,
+                    WF_ATTR_LADDER_REMAINING_KWH: _bl.get("remaining"),
                     WF_ATTR_LADDER_TARIFF: _bl["price"],
                 }
                 _LOGGER.debug("ladder from bill pdf: %s", _bl["tier"])
